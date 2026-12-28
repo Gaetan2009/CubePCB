@@ -1,0 +1,65 @@
+[
+  {
+    "name": "PCB peint · ablation",
+    "feed_mm_min": 1200,
+    "power_w": 2.5,
+    "passes": 1,
+    "hatch": "Horizontal",
+    "dynamic": true,
+    "pitch_mm": 0.15
+  },
+  {
+    "name": "Papier kraft non traité · gravure",
+    "feed_mm_min": 1000,
+    "power_w": 0.8,
+    "passes": 1,
+    "hatch": "Horizontal",
+    "dynamic": true,
+    "pitch_mm": 0.15
+  },
+  {
+    "name": "Carton fin non traité · gravure",
+    "feed_mm_min": 1000,
+    "power_w": 0.8,
+    "passes": 1,
+    "hatch": "Horizontal",
+    "dynamic": true,
+    "pitch_mm": 0.15
+  },
+  {
+    "name": "Carton fin non traité · essai de coupe",
+    "feed_mm_min": 1200,
+    "power_w": 2,
+    "passes": 1,
+    "hatch": "Follow",
+    "dynamic": true,
+    "pitch_mm": 0.15
+  },
+  {
+    "name": "PMMA noir opaque · gravure",
+    "feed_mm_min": 1000,
+    "power_w": 1.5,
+    "passes": 1,
+    "hatch": "Horizontal",
+    "dynamic": true,
+    "pitch_mm": 0.15
+  },
+  {
+    "name": "PMMA noir opaque 3 mm · essai de coupe",
+    "feed_mm_min": 300,
+    "power_w": 10,
+    "passes": 1,
+    "hatch": "Follow",
+    "dynamic": true,
+    "pitch_mm": 0.15
+  },
+  {
+    "name": "Inox préparé au produit de marquage · marquage",
+    "feed_mm_min": 1200,
+    "power_w": 2,
+    "passes": 1,
+    "hatch": "Horizontal",
+    "dynamic": true,
+    "pitch_mm": 0.15
+  }
+]

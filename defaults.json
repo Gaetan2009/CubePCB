@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "settings": {
+    "width_mm": 120,
+    "height_mm": 120,
+    "dpi": 254,
+    "invert": false,
+    "mirror_x": false,
+    "mirror_y": true,
+    "pitch_mm": 0.15,
+    "kerf_mm": 0,
+    "material_thickness_mm": 0,
+    "hatch": "Horizontal",
+    "feed": 1200,
+    "power": 250,
+    "passes": 1,
+    "dynamic": true
+  },
+  "scale": {
+    "rated_watts": 10,
+    "max_s": 1000
+  },
+  "aim_power": 100,
+  "image_box": null
+}
