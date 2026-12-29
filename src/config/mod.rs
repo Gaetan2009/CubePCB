@@ -9,6 +9,12 @@ const PROJECT_VERSION: u32 = 1;
 const DEFAULTS_VERSION: u32 = 1;
 const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_DEFAULTS_BYTES: u64 = 64 * 1024;
+pub const JOG_STEP_RANGE: std::ops::RangeInclusive<f32> = 0.1..=50.0;
+pub const GLASS_OPACITY_RANGE: std::ops::RangeInclusive<u8> = 40..=90;
+
+fn default_jog_step_mm() -> f32 {
+    1.0
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LaserScale {
@@ -48,11 +54,61 @@ pub struct StartupDefaults {
     pub scale: LaserScale,
     pub aim_power: u16,
     pub image_box: Option<[f32; 4]>,
+    #[serde(default = "default_jog_step_mm")]
+    pub jog_step_mm: f32,
+    #[serde(default)]
+    pub preferences: Preferences,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppTheme {
+    #[default]
+    Dark,
+    Light,
+    System,
+    LiquidGlass,
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub theme: AppTheme,
+    pub glass_opacity: u8,
+    pub glass_acrylic: bool,
+    pub zoom_percent: u16,
+    pub show_grid: bool,
+    pub grid_spacing_mm: f32,
+    pub show_laser_position: bool,
+    pub show_rapid_moves: bool,
+    pub double_click_jog: bool,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            theme: AppTheme::Dark,
+            glass_opacity: 53,
+            glass_acrylic: false,
+            zoom_percent: 100,
+            show_grid: true,
+            grid_spacing_mm: 10.0,
+            show_laser_position: true,
+            show_rapid_moves: true,
+            double_click_jog: true,
+        }
+    }
 }
 
 impl Default for StartupDefaults {
     fn default() -> Self {
-        Self::new(Settings::default(), LaserScale::default(), 100, None)
+        Self::new(
+            Settings::default(),
+            LaserScale::default(),
+            100,
+            None,
+            default_jog_step_mm(),
+        )
     }
 }
 
@@ -62,6 +118,7 @@ impl StartupDefaults {
         scale: LaserScale,
         aim_power: u16,
         image_box: Option<[f32; 4]>,
+        jog_step_mm: f32,
     ) -> Self {
         Self {
             version: DEFAULTS_VERSION,
@@ -69,6 +126,21 @@ impl StartupDefaults {
             scale,
             aim_power,
             image_box,
+            jog_step_mm,
+            preferences: Preferences::default(),
+        }
+    }
+
+    pub fn read_or_default(path: &Path) -> Result<Self> {
+        match Self::read(path) {
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Ok(Self::default())
+            }
+            result => result,
         }
     }
 
@@ -99,6 +171,22 @@ impl StartupDefaults {
         ensure!(
             self.version == DEFAULTS_VERSION,
             "Version de defaults.json non prise en charge"
+        );
+        ensure!(
+            JOG_STEP_RANGE.contains(&self.jog_step_mm),
+            "Pas de déplacement hors limites"
+        );
+        ensure!(
+            (90..=125).contains(&self.preferences.zoom_percent),
+            "Taille de l’interface hors limites"
+        );
+        ensure!(
+            GLASS_OPACITY_RANGE.contains(&self.preferences.glass_opacity),
+            "Opacité du verre hors limites"
+        );
+        ensure!(
+            (1.0..=100.0).contains(&self.preferences.grid_spacing_mm),
+            "Maille de la grille hors limites"
         );
         validate_parameters(&self.settings, self.scale, self.aim_power, self.image_box)
     }

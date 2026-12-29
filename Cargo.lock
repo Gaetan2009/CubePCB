@@ -810,13 +810,14 @@ dependencies = [
 
 [[package]]
 name = "cubepcb"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64",
  "eframe",
  "egui",
  "image",
+ "raw-window-handle",
  "resvg",
  "rfd",
  "serde",
@@ -824,6 +825,7 @@ dependencies = [
  "serialport",
  "toml",
  "usvg",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

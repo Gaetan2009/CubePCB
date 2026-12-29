@@ -4,7 +4,7 @@ use crate::{
         imported::{Imported, MAX_SOURCE_BYTES},
         toolpath::Hatch,
     },
-    config::{self, Asset, Project, StartupDefaults},
+    config::{self, AppTheme, Asset, Project, StartupDefaults},
 };
 use anyhow::{ensure, Result};
 use eframe::egui::{self, Color32, CursorIcon, Pos2, Rect, Stroke, Vec2};
@@ -53,16 +53,33 @@ impl CubePcbApp {
         else {
             return;
         };
-        match crate::parser::load(&path) {
-            Ok(image) => {
+        let result = crate::parser::load(&path).and_then(|image| {
+            let bounds = match image.size_mm {
+                Some([width, height]) => {
+                    let (board_w, board_h) = (self.settings.width_mm, self.settings.height_mm);
+                    // Allow for floating-point conversion at the exact edge of the bed.
+                    ensure!(width <= board_w + 0.001 && height <= board_h + 0.001,
+                        "SVG de {width:.2} × {height:.2} mm trop grand pour le plateau de {board_w:.2} × {board_h:.2} mm");
+                    let (w, h) = ((width / board_w).min(1.0), (height / board_h).min(1.0));
+                    let [left, _, _, bottom] = self.default_image_box.unwrap_or(FULL_BOX);
+                    let left = left.min(1.0 - w);
+                    let bottom = bottom.max(h);
+                    Some([left, bottom - h, left + w, bottom])
+                }
+                None => self.default_image_box,
+            };
+            Ok((image, bounds))
+        });
+        match result {
+            Ok((image, bounds)) => {
                 self.path = display_name(&path);
-                self.image = Some(image);
+                self.image = Some(image.pixels);
                 self.image_texture = None;
                 self.gcode_source = None;
                 self.imported = None;
-                self.image_box = self.default_image_box;
+                self.image_box = bounds;
                 self.image_drag = None;
-                self.image_selected = false;
+                self.image_selected = image.size_mm.is_some();
                 self.prepare();
             }
             Err(error) => self.status = format!("{error:#}"),
@@ -232,6 +249,7 @@ impl CubePcbApp {
     pub(super) fn menu_bar(&mut self, ui: &mut egui::Ui) {
         let can_edit = self.job_started.is_none() && !self.confirm_start && !self.laser_aim_on;
         egui::menu::bar(ui, |ui| {
+            ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
             ui.add_enabled_ui(can_edit, |ui| {
                 ui.menu_button("Fichier", |ui| {
                     for (label, action) in [
@@ -274,12 +292,28 @@ impl CubePcbApp {
                 ui.menu_button("Réglages", |ui| {
                     if ui.button("Plan et puissance du laser…").clicked() {
                         ui.close_menu();
-                        self.show_machine_settings = true;
+                        self.open_settings();
                     }
                     ui.menu_button("Réglages de démarrage", |ui| self.defaults_menu(ui));
                     ui.menu_button("Préréglages matière", |ui| self.preset_menu(ui));
                 });
             });
+            ui.separator();
+            if ui
+                .selectable_label(!self.show_settings, "Atelier")
+                .clicked()
+            {
+                self.show_settings = false;
+            }
+            if ui
+                .add_enabled_ui(!self.confirm_start, |ui| {
+                    ui.selectable_label(self.show_settings, "Paramètres")
+                        .clicked()
+                })
+                .inner
+            {
+                self.open_settings();
+            }
             if let Some(path) = &self.project_path {
                 ui.separator();
                 ui.label(display_name(path));
@@ -300,12 +334,14 @@ impl CubePcbApp {
             } else {
                 self.default_image_box
             };
-            let defaults = StartupDefaults::new(
+            let mut defaults = StartupDefaults::new(
                 self.settings.clone(),
                 self.scale,
                 self.laser_aim_power,
                 image_box,
+                self.jog_step_mm,
             );
+            defaults.preferences = self.preferences;
             match defaults.write(&self.defaults_path) {
                 Ok(()) => {
                     self.default_image_box = image_box;
@@ -322,6 +358,9 @@ impl CubePcbApp {
                     self.settings = defaults.settings;
                     self.scale = defaults.scale;
                     self.laser_aim_power = defaults.aim_power;
+                    self.jog_step_mm = defaults.jog_step_mm;
+                    self.preferences = defaults.preferences;
+                    self.apply_preferences(ui.ctx());
                     self.default_image_box = defaults.image_box;
                     if self.image.is_some() {
                         self.image_box = defaults.image_box;
@@ -338,7 +377,7 @@ impl CubePcbApp {
             }
         }
         if let Some(error) = &self.defaults_error {
-            ui.colored_label(Color32::LIGHT_RED, error);
+            ui.colored_label(ui.visuals().error_fg_color, error);
         }
     }
 
@@ -361,7 +400,7 @@ impl CubePcbApp {
             }
         }
         if let Some(error) = &self.presets_error {
-            ui.colored_label(Color32::LIGHT_RED, error);
+            ui.colored_label(ui.visuals().error_fg_color, error);
         } else if self.presets.is_empty() {
             ui.label("Aucun préréglage dans le fichier.");
         }
@@ -510,7 +549,11 @@ impl CubePcbApp {
                 }
             } else {
                 ui.label("Le trajet importé conserve ses vitesses et ses puissances.");
-                ui.label("Orange · laser actif     Gris · déplacement");
+                if self.preferences.show_rapid_moves {
+                    ui.label("Orange · laser actif     Gris · déplacement");
+                } else {
+                    ui.label("Orange · laser actif");
+                }
                 if self
                     .imported
                     .as_ref()
@@ -603,50 +646,33 @@ impl CubePcbApp {
         self.show_image_dimensions &= open;
     }
 
-    pub(super) fn machine_settings(&mut self, ctx: &egui::Context) {
-        if !self.show_machine_settings {
-            return;
-        }
-        let mut open = true;
+    pub(super) fn machine_settings(&mut self, ui: &mut egui::Ui) {
         let old_scale = self.scale;
         let old_size = (self.settings.width_mm, self.settings.height_mm);
-        egui::Window::new("Plan et puissance du laser")
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.add_enabled_ui(
-                    self.job_started.is_none() && !self.laser_aim_on && !self.confirm_start,
-                    |ui| {
-                        dimension(
-                            ui,
-                            "Largeur du plateau ",
-                            &mut self.settings.width_mm,
-                            1.0..=1000.0,
-                        );
-                        dimension(
-                            ui,
-                            "Hauteur du plateau ",
-                            &mut self.settings.height_mm,
-                            1.0..=1000.0,
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut self.scale.rated_watts)
-                                .range(1.0..=100.0)
-                                .speed(0.1)
-                                .suffix(" W")
-                                .prefix("Module laser "),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut self.scale.max_s)
-                                .range(1..=65535)
-                                .prefix("Maximum S ($30) "),
-                        );
-                        ui.small(
-                            "Recopie le $30 du contrôleur. Ce champ ne modifie pas le firmware.",
-                        );
-                    },
-                );
-            });
-        self.show_machine_settings = open;
+        ui.add_enabled_ui(
+            self.job_started.is_none() && !self.laser_aim_on && !self.confirm_start,
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    dimension(ui, "Largeur ", &mut self.settings.width_mm, 1.0..=1000.0);
+                    dimension(ui, "Hauteur ", &mut self.settings.height_mm, 1.0..=1000.0);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.scale.rated_watts)
+                            .range(1.0..=100.0)
+                            .speed(0.1)
+                            .suffix(" W")
+                            .prefix("Module laser "),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut self.scale.max_s)
+                            .range(1..=65535)
+                            .prefix("Maximum S ($30) "),
+                    );
+                });
+                ui.small("Recopie ici le $30 du contrôleur pour étalonner l’affichage en watts.");
+            },
+        );
         if old_scale != self.scale || old_size != (self.settings.width_mm, self.settings.height_mm)
         {
             self.gcode.clear();
@@ -655,11 +681,24 @@ impl CubePcbApp {
     }
 
     pub(super) fn canvas(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Plan de travail");
-        let can_move = self.job_started.is_none()
-            && !self.confirm_start
-            && !self.show_machine_settings
-            && !self.show_image_dimensions;
+        let can_move =
+            self.job_started.is_none() && !self.confirm_start && !self.show_image_dimensions;
+        let (w, h) = (self.settings.width_mm, self.settings.height_mm);
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Plan de travail");
+            if self.image_selected && self.image.is_some() {
+                let [l, t, r, b] = self.image_box.unwrap_or(FULL_BOX);
+                let label = format!("{:.2} × {:.2} mm", (r - l) * w, (b - t) * h);
+                if ui
+                    .add_enabled(can_move, egui::Button::new(label))
+                    .on_hover_text("Cliquer pour modifier les cotes de l’image")
+                    .clicked()
+                {
+                    self.show_image_dimensions = true;
+                    self.image_drag = None;
+                }
+            }
+        });
         let available = ui.available_size();
         let side = available.x.min(available.y).max(0.0);
         let (space, _) = ui.allocate_exact_size(available.max(Vec2::ZERO), egui::Sense::hover());
@@ -667,7 +706,6 @@ impl CubePcbApp {
             return;
         }
         let square = Rect::from_center_size(space.center(), Vec2::splat(side));
-        let (w, h) = (self.settings.width_mm, self.settings.height_mm);
         let scale = (side - 8.0).max(1.0) / w.max(h);
         let board = Rect::from_center_size(square.center(), egui::vec2(w * scale, h * scale));
         let response = ui.interact(
@@ -676,29 +714,52 @@ impl CubePcbApp {
             egui::Sense::click_and_drag(),
         );
         let painter = ui.painter_at(square);
-        painter.rect_filled(square, 5.0, Color32::from_gray(18));
-        painter.rect_filled(board, 2.0, Color32::from_gray(29));
+        let dark = ui.visuals().dark_mode;
+        let gray = |dark_value, light_value| {
+            Color32::from_gray(if dark { dark_value } else { light_value })
+        };
+        let selection = if dark {
+            Color32::LIGHT_BLUE
+        } else {
+            Color32::from_rgb(0, 91, 156)
+        };
+        let glass = self.preferences.theme == AppTheme::LiquidGlass;
+        let shell = if glass {
+            Color32::from_rgba_unmultiplied(217, 240, 255, 24)
+        } else {
+            gray(18, 230)
+        };
+        let bed = if glass {
+            Color32::from_rgba_unmultiplied(232, 247, 255, 50)
+        } else {
+            gray(29, 250)
+        };
+        let grid = if glass {
+            Color32::from_rgba_unmultiplied(27, 74, 109, 96)
+        } else {
+            gray(51, 210)
+        };
+        painter.rect_filled(square, 13.0, shell);
+        painter.rect_filled(board, 9.0, bed);
+        painter.rect_stroke(board, 9.0, ui.visuals().window_stroke());
 
         let (to_screen, to_work) = (
             |[x, y]: [f32; 2]| egui::pos2(board.left() + x * scale, board.bottom() - y * scale),
             |p: Pos2| [(p.x - board.left()) / scale, (board.bottom() - p.y) / scale],
         );
-        let spacing = if scale >= 5.0 {
-            5.0
-        } else {
-            (w.max(h) / 100.0).ceil() * 10.0
-        };
-        let stroke = Stroke::new(1.0_f32, Color32::from_gray(51));
-        for n in 0..=(w / spacing) as u32 {
-            let x = n as f32 * spacing;
-            painter.line_segment([to_screen([x, 0.0]), to_screen([x, h])], stroke);
-        }
-        for n in 0..=(h / spacing) as u32 {
-            let y = n as f32 * spacing;
-            painter.line_segment([to_screen([0.0, y]), to_screen([w, y])], stroke);
+        if self.preferences.show_grid {
+            let spacing = self.preferences.grid_spacing_mm;
+            let stroke = Stroke::new(1.0_f32, grid);
+            for n in 0..=(w / spacing) as u32 {
+                let x = n as f32 * spacing;
+                painter.line_segment([to_screen([x, 0.0]), to_screen([x, h])], stroke);
+            }
+            for n in 0..=(h / spacing) as u32 {
+                let y = n as f32 * spacing;
+                painter.line_segment([to_screen([0.0, y]), to_screen([w, y])], stroke);
+            }
         }
 
-        let mut dimension_label = None;
         if let Some(im) = &self.image {
             let [l, t, r, b] = self.image_box.unwrap_or(FULL_BOX);
             let image_rect = Rect::from_min_max(
@@ -745,7 +806,7 @@ impl CubePcbApp {
                 Color32::WHITE,
             );
             if self.image_selected {
-                painter.rect_stroke(image_rect, 0.0, Stroke::new(1.5_f32, Color32::LIGHT_BLUE));
+                painter.rect_stroke(image_rect, 0.0, Stroke::new(1.5_f32, selection));
                 for point in [
                     image_rect.left_top(),
                     image_rect.right_top(),
@@ -755,60 +816,32 @@ impl CubePcbApp {
                     painter.rect_filled(
                         Rect::from_center_size(point, Vec2::splat(8.0)),
                         1.0,
-                        Color32::LIGHT_BLUE,
+                        selection,
                     );
-                }
-                let label = format!("{:.2} × {:.2} mm", (r - l) * w, (b - t) * h);
-                let label_at = egui::pos2(
-                    image_rect.center().x,
-                    (image_rect.top() + 5.0).min(image_rect.bottom()),
-                );
-                let label =
-                    painter.layout_no_wrap(label, egui::FontId::proportional(13.0), Color32::WHITE);
-                let origin = label_at - egui::vec2(label.size().x / 2.0, 0.0);
-                let button_rect =
-                    Rect::from_min_size(origin, label.size()).expand2(egui::vec2(6.0, 3.0));
-                dimension_label = Some(button_rect);
-                let edit = ui.interact(
-                    button_rect,
-                    ui.id().with("image_dimensions"),
-                    egui::Sense::click(),
-                );
-                let hovered = can_move && edit.hovered();
-                painter.rect_filled(
-                    button_rect,
-                    3.0,
-                    if hovered {
-                        Color32::from_rgb(39, 68, 87)
-                    } else {
-                        Color32::from_gray(25)
-                    },
-                );
-                painter.galley(origin, label, Color32::WHITE);
-                if can_move
-                    && edit
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Cliquer pour modifier les cotes de l’image")
-                        .clicked()
-                {
-                    self.show_image_dimensions = true;
-                    self.image_drag = None;
                 }
             }
             if can_move && !self.show_image_dimensions {
-                self.edit_image(ui, board, image_rect, dimension_label);
+                self.edit_image(ui, board, image_rect);
             }
         } else if let Some(program) = &self.imported {
             let (mut travel, mut mark) = (Vec::new(), Vec::new());
             let stride = program.segments.len().div_ceil(30_000).max(1);
             for segment in program.segments.iter().step_by(stride) {
+                if !segment.laser && !self.preferences.show_rapid_moves {
+                    continue;
+                }
                 let points = [to_screen(segment.from), to_screen(segment.to)];
                 let shape = egui::Shape::line_segment(
                     points,
                     if segment.laser {
-                        Stroke::new(1.3_f32, Color32::from_rgb(255, 164, 87))
+                        let orange = if dark {
+                            Color32::from_rgb(255, 164, 87)
+                        } else {
+                            Color32::from_rgb(171, 75, 0)
+                        };
+                        Stroke::new(1.3_f32, orange)
                     } else {
-                        Stroke::new(1.0_f32, Color32::from_gray(105))
+                        Stroke::new(1.0_f32, gray(105, 145))
                     },
                 );
                 if segment.laser {
@@ -820,7 +853,10 @@ impl CubePcbApp {
             painter.extend(travel);
             painter.extend(mark);
         }
-        if let Some((x, y)) = self.machine_pos {
+        if let Some((x, y)) = self
+            .machine_pos
+            .filter(|_| self.preferences.show_laser_position)
+        {
             let p = to_screen([x, y]);
             if board.contains(p) {
                 let stroke = Stroke::new(2.0_f32, Color32::RED);
@@ -828,23 +864,22 @@ impl CubePcbApp {
                 painter.line_segment([p - egui::vec2(0.0, 8.0), p + egui::vec2(0.0, 8.0)], stroke);
             }
         }
-        if can_move && !self.show_image_dimensions && response.double_clicked() {
-            if let Some(pos) = response.interact_pointer_pos().filter(|pos| {
-                board.contains(*pos) && !dimension_label.is_some_and(|label| label.contains(*pos))
-            }) {
+        if self.preferences.double_click_jog
+            && can_move
+            && !self.show_image_dimensions
+            && response.double_clicked()
+        {
+            if let Some(pos) = response
+                .interact_pointer_pos()
+                .filter(|pos| board.contains(*pos))
+            {
                 let [x, y] = to_work(pos);
                 self.send(&format!("G90\nG0 X{x:.3} Y{y:.3}"));
             }
         }
     }
 
-    fn edit_image(
-        &mut self,
-        ui: &egui::Ui,
-        board: Rect,
-        image_rect: Rect,
-        dimensions: Option<Rect>,
-    ) {
+    fn edit_image(&mut self, ui: &egui::Ui, board: Rect, image_rect: Rect) {
         let (pressed, down, pointer, window_focused) = ui.ctx().input(|input| {
             (
                 input.pointer.primary_pressed(),
@@ -855,11 +890,6 @@ impl CubePcbApp {
         });
         if !down || !window_focused {
             self.image_drag = None;
-        }
-        if self.image_drag.is_none()
-            && pointer.is_some_and(|p| dimensions.is_some_and(|rect| rect.contains(p)))
-        {
-            return;
         }
         let over_image =
             |p: &Pos2| board.expand(4.0).contains(*p) && image_rect.expand(8.0).contains(*p);

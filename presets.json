@@ -9,9 +9,18 @@
     "pitch_mm": 0.15
   },
   {
-    "name": "Papier kraft non traité · gravure",
+    "name": "Papier · gravure",
     "feed_mm_min": 1000,
     "power_w": 0.8,
+    "passes": 1,
+    "hatch": "Horizontal",
+    "dynamic": true,
+    "pitch_mm": 0.15
+  },
+  {
+    "name": "Papier · coupe",
+    "feed_mm_min": 1000,
+    "power_w": 3.2,
     "passes": 1,
     "hatch": "Horizontal",
     "dynamic": true,

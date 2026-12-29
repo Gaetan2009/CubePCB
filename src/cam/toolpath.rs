@@ -80,35 +80,46 @@ pub fn raster(img: &GrayImage, s: &Settings) -> Result<Vec<Move>> {
         let mut reverse = false;
         let mut k = 0;
         while k < minor {
-            let mut runs: Vec<Vec<(f32, f32)>> = Vec::new();
-            let mut run = Vec::new();
-            for j in 0..major {
-                let (px, py) = if vertical { (k, j) } else { (j, k) };
+            let pixel = |j| {
+                let along = if reverse { major - 1 - j } else { j };
+                if vertical {
+                    (k, along)
+                } else {
+                    (along, k)
+                }
+            };
+            let burn = |j| {
+                let (px, py) = pixel(j);
                 let (ix, iy) = mirror_pixel(px, py, img.width(), img.height(), s);
                 let luma = img.get_pixel(ix, iy)[0];
-                let burn = if s.invert { luma > 127 } else { luma < 127 };
-                if burn {
-                    let x = (px as f32 + 0.5) * sx;
-                    let y = (py as f32 + 0.5) * sy;
-                    run.push((x, y));
-                } else if !run.is_empty() {
-                    runs.push(std::mem::take(&mut run));
+                if s.invert {
+                    luma > 127
+                } else {
+                    luma < 127
                 }
-            }
-            if !run.is_empty() {
-                runs.push(run);
-            }
-            if reverse {
-                runs.reverse();
-            }
-            for mut pts in runs {
-                if reverse {
-                    pts.reverse();
+            };
+            let point = |j, laser| {
+                let (px, py) = pixel(j);
+                Move {
+                    x: (px as f32 + 0.5) * sx,
+                    y: (py as f32 + 0.5) * sy,
+                    laser,
                 }
-                if let Some(&(x, y)) = pts.first() {
-                    out.push(Move { x, y, laser: false });
+            };
+            let mut j = 0;
+            while j < major {
+                if !burn(j) {
+                    j += 1;
+                    continue;
                 }
-                out.extend(pts.into_iter().map(|(x, y)| Move { x, y, laser: true }));
+                let start = j;
+                j += 1;
+                while j < major && burn(j) {
+                    j += 1;
+                }
+                // A constant-power, straight run needs only its two endpoints.
+                out.push(point(start, false));
+                out.push(point(j - 1, true));
             }
             reverse = !reverse;
             k += step;
@@ -119,6 +130,44 @@ pub fn raster(img: &GrayImage, s: &Settings) -> Result<Vec<Move>> {
         scan(true)
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod raster_tests {
+    use super::*;
+
+    #[test]
+    fn scan_keeps_both_endpoints_and_lifts_for_each_gap() {
+        let image =
+            GrayImage::from_raw(6, 2, vec![0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 255, 0]).unwrap();
+        let settings = Settings {
+            width_mm: 6.0,
+            height_mm: 2.0,
+            pitch_mm: 1.0,
+            mirror_y: false,
+            ..Settings::default()
+        };
+
+        let points: Vec<_> = raster(&image, &settings)
+            .unwrap()
+            .into_iter()
+            .map(|point| (point.x, point.y, point.laser))
+            .collect();
+
+        assert_eq!(
+            points,
+            [
+                (0.5, 0.5, false),
+                (2.5, 0.5, true),
+                (4.5, 0.5, false),
+                (5.5, 0.5, true),
+                (5.5, 1.5, false),
+                (5.5, 1.5, true),
+                (3.5, 1.5, false),
+                (1.5, 1.5, true),
+            ]
+        );
+    }
 }
 
 /// Thins dark raster strokes to a one-pixel skeleton and follows each skeleton branch.

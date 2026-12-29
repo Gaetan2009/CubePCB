@@ -1,6 +1,6 @@
 [package]
 name = "cubepcb"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "PCB laser preparation and GRBL control"
 license = "MIT"
@@ -18,6 +18,10 @@ toml = "0.8"
 anyhow = "1"
 rfd = "0.15"
 base64 = "0.22"
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm"] }
 
 [profile.release]
 lto = true

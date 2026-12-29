@@ -1,3 +1,6 @@
+mod appearance;
+mod jog;
+mod preferences;
 mod workspace;
 
 use crate::{
@@ -6,8 +9,8 @@ use crate::{
         imported::Imported,
         toolpath::{self, Hatch, Settings},
     },
-    comm::{self, Event, Link},
-    config::{self, LaserScale, Preset, StartupDefaults},
+    comm::{self, Event, Link, MotionGate},
+    config::{self, AppTheme, LaserScale, Preferences, Preset, StartupDefaults},
 };
 use eframe::egui;
 use image::GrayImage;
@@ -18,6 +21,7 @@ pub struct CubePcbApp {
     selected: usize,
     link: Option<Link>,
     link_ready: bool,
+    motion_gate: MotionGate,
     log: Vec<String>,
     image: Option<GrayImage>,
     image_texture: Option<egui::TextureHandle>,
@@ -28,7 +32,12 @@ pub struct CubePcbApp {
     defaults_error: Option<String>,
     default_image_box: Option<[f32; 4]>,
     scale: LaserScale,
-    show_machine_settings: bool,
+    show_settings: bool,
+    preferences: Preferences,
+    #[cfg(target_os = "windows")]
+    applied_acrylic: Option<bool>,
+    #[cfg(target_os = "windows")]
+    acrylic_unavailable: bool,
     show_image_dimensions: bool,
     preset_name: Option<String>,
     presets: Vec<Preset>,
@@ -44,6 +53,7 @@ pub struct CubePcbApp {
     confirm_start: bool,
     laser_aim_on: bool,
     laser_aim_power: u16,
+    jog_step_mm: f32,
     image_box: Option<[f32; 4]>,
     image_drag: Option<workspace::ImageDrag>,
     image_selected: bool,
@@ -53,7 +63,7 @@ pub struct CubePcbApp {
     estimated_secs: f32,
 }
 impl CubePcbApp {
-    pub fn new() -> Self {
+    pub fn new(ctx: &egui::Context) -> Self {
         let (link, status) = match Link::detect() {
             Ok(link) => (Some(link), "Recherche de GRBL…".into()),
             Err(error) => (None, error.to_string()),
@@ -64,23 +74,17 @@ impl CubePcbApp {
             Err(error) => (Vec::new(), Some(format!("{error:#}"))),
         };
         let defaults_path = config::defaults_path();
-        let (defaults, defaults_error) = match StartupDefaults::read(&defaults_path) {
+        let (defaults, defaults_error) = match StartupDefaults::read_or_default(&defaults_path) {
             Ok(defaults) => (defaults, None),
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                (StartupDefaults::default(), None)
-            }
             Err(error) => (StartupDefaults::default(), Some(format!("{error:#}"))),
         };
         let log = defaults_error.iter().cloned().collect();
-        Self {
+        let app = Self {
             ports: comm::ports(),
             selected: 0,
             link,
             link_ready: false,
+            motion_gate: MotionGate::Ready,
             log,
             image: None,
             image_texture: None,
@@ -91,7 +95,12 @@ impl CubePcbApp {
             defaults_error,
             default_image_box: defaults.image_box,
             scale: defaults.scale,
-            show_machine_settings: false,
+            show_settings: false,
+            preferences: defaults.preferences,
+            #[cfg(target_os = "windows")]
+            applied_acrylic: None,
+            #[cfg(target_os = "windows")]
+            acrylic_unavailable: false,
             show_image_dimensions: false,
             preset_name: None,
             presets,
@@ -107,6 +116,7 @@ impl CubePcbApp {
             confirm_start: false,
             laser_aim_on: false,
             laser_aim_power: defaults.aim_power,
+            jog_step_mm: defaults.jog_step_mm,
             image_box: None,
             image_drag: None,
             image_selected: false,
@@ -114,10 +124,12 @@ impl CubePcbApp {
             machine_state: String::new(),
             job_started: None,
             estimated_secs: 0.0,
-        }
+        };
+        app.apply_preferences(ctx);
+        app
     }
     fn send(&mut self, s: &str) -> bool {
-        if !self.link_ready {
+        if !self.link_ready || !self.motion_gate.allows(s) {
             return false;
         }
         if let Some(l) = &self.link {
@@ -132,6 +144,97 @@ impl CubePcbApp {
         }
         false
     }
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        // Lay out the action buttons first so a long error can't push STOP out of view.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let stop = egui::Button::new(
+                egui::RichText::new("STOP / Reset")
+                    .strong()
+                    .color(egui::Color32::WHITE),
+            )
+            .fill(egui::Color32::from_rgb(170, 35, 54))
+            .stroke(egui::Stroke::NONE);
+            if ui.add(stop).clicked() && self.send("\u{18}") {
+                self.laser_aim_on = false;
+                self.job_started = None;
+                self.status = "Reset envoyé".into();
+            }
+            let aim_label = if self.laser_aim_on {
+                "Couper le viseur".into()
+            } else {
+                format!("Viseur ({:.2} W)", self.scale.watts(self.laser_aim_power))
+            };
+            if ui
+                .add_enabled(
+                    self.link_ready
+                        && self.motion_gate == MotionGate::Ready
+                        && self.job_started.is_none(),
+                    egui::Button::new(aim_label),
+                )
+                .on_hover_text("Puissance nominale calculée à partir de la consigne GRBL")
+                .clicked()
+            {
+                if self.laser_aim_on {
+                    if self.send("M5 S0\nG0") {
+                        self.laser_aim_on = false;
+                    }
+                } else {
+                    self.laser_aim_on = self.apply_aim_power();
+                }
+            }
+            let start = egui::Button::new(
+                egui::RichText::new("Démarrer")
+                    .strong()
+                    .color(egui::Color32::WHITE),
+            )
+            .fill(egui::Color32::from_rgb(29, 100, 189))
+            .stroke(egui::Stroke::NONE);
+            if ui
+                .add_enabled(
+                    self.link_ready
+                        && self.motion_gate == MotionGate::Ready
+                        && self.has_asset()
+                        && self.job_started.is_none()
+                        && !self.show_settings,
+                    start,
+                )
+                .clicked()
+            {
+                if self.gcode.is_empty() {
+                    self.prepare();
+                }
+                if !self.gcode.is_empty() {
+                    self.confirm_start = true;
+                }
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.heading("CubePCB");
+                ui.separator();
+                if self.link_ready && !self.machine_state.is_empty() {
+                    let state = match self.motion_gate {
+                        MotionGate::Ready => self.machine_state.as_str(),
+                        MotionGate::ResetRequired => "Alarme",
+                        MotionGate::Resetting => "Reset",
+                        MotionGate::HomeRequired => "Origine requise",
+                        MotionGate::Homing => "Prise d’origine",
+                    };
+                    let state = egui::RichText::new(state)
+                        .strong()
+                        .color(ui.visuals().hyperlink_color);
+                    ui.label(state);
+                }
+                if self.job_started.is_some() {
+                    let total = self.job_total.max(1) as f32;
+                    let ratio = (self.job_lines as f32 / total).clamp(0.0, 1.0);
+                    let left = (self.job_seconds * (1.0 - ratio)).max(0.0) as u64;
+                    ui.small(format!("Restant estimé {:02}:{:02}", left / 60, left % 60));
+                }
+                ui.add(egui::Label::new(egui::RichText::new(&self.status).small()).truncate())
+                    .on_hover_text(&self.status);
+            });
+        });
+    }
+
     fn prepare(&mut self) {
         self.gcode.clear();
         if self.gcode_source.is_some() {
@@ -175,13 +278,22 @@ impl CubePcbApp {
     }
 }
 impl eframe::App for CubePcbApp {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        if self.preferences.theme == AppTheme::LiquidGlass {
+            [0.0; 4]
+        } else {
+            appearance::solid_backdrop(visuals.dark_mode).to_normalized_gamma_f32()
+        }
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(l) = &self.link {
             while let Ok(ev) = l.rx.try_recv() {
                 match ev {
                     Event::Probing(port) => self.status = format!("Attente de GRBL sur {port}…"),
                     Event::Connected(port) => {
                         self.link_ready = true;
+                        self.motion_gate = MotionGate::Ready;
                         if let Some(index) = self.ports.iter().position(|p| p == &port) {
                             self.selected = index;
                         } else {
@@ -189,6 +301,19 @@ impl eframe::App for CubePcbApp {
                             self.ports.push(port.clone());
                         }
                         self.status = format!("GRBL connecté sur {port}");
+                    }
+                    Event::MotionGate(gate) => {
+                        let homed = self.motion_gate == MotionGate::Homing;
+                        self.motion_gate = gate;
+                        if gate != MotionGate::Ready {
+                            self.job_started = None;
+                            self.confirm_start = false;
+                            if gate != MotionGate::Homing {
+                                self.laser_aim_on = false;
+                            }
+                        } else if homed {
+                            self.status = "Prise d’origine terminée · GRBL prêt".into();
+                        }
                     }
                     Event::Line(s) => {
                         if s.starts_with('<') {
@@ -201,7 +326,11 @@ impl eframe::App for CubePcbApp {
                                 .to_owned();
                         } else {
                             if s.starts_with("error:") || s.starts_with("ALARM:") {
-                                self.status = format!("GRBL: {s}");
+                                self.status = match s.as_str() {
+                                    "ALARM:1" => "ALARM:1 · fin de course déclenchée".into(),
+                                    "ALARM:3" => "ALARM:3 · Reset pendant un déplacement".into(),
+                                    _ => format!("GRBL · {s}"),
+                                };
                                 self.job_started = None;
                             }
                             self.log.push(s);
@@ -209,7 +338,9 @@ impl eframe::App for CubePcbApp {
                     }
                     Event::Disconnected(e) => {
                         self.log.push(e.clone());
-                        self.status = if e.contains(" / ") {
+                        self.status = if self.job_started.is_some() {
+                            format!("Gravure interrompue · arrêt non confirmé · {e}")
+                        } else if e.contains(" / ") {
                             "Aucun port n’a répondu. Détail dans la console.".into()
                         } else {
                             format!("Déconnecté · {e}")
@@ -238,195 +369,164 @@ impl eframe::App for CubePcbApp {
         {
             self.job_started = None;
         }
-        egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| self.menu_bar(ui));
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("CubePCB");
-                ui.separator();
-                ui.label(&self.status);
-                if self.link_ready && !self.machine_state.is_empty() {
-                    ui.label(&self.machine_state);
-                }
-                if self.job_started.is_some() {
-                    let total = self.job_total.max(1) as f32;
-                    let ratio = (self.job_lines as f32 / total).clamp(0.0, 1.0);
-                    let left = (self.job_seconds * (1.0 - ratio)).max(0.0);
-                    ui.label(format!(
-                        "Restant estimé: {:02}:{:02}",
-                        (left as u64) / 60,
-                        left as u64 % 60
-                    ));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("■ STOP / Reset").clicked() && self.send("\u{18}") {
-                        self.laser_aim_on = false;
-                        self.job_started = None;
-                        self.status = "Reset envoyé".into()
-                    }
-                    let aim_label = if self.laser_aim_on {
-                        "◎ Couper le viseur".into()
-                    } else {
-                        format!("◎ Viseur ({:.2} W)", self.scale.watts(self.laser_aim_power))
-                    };
-                    if ui
-                        .add_enabled(
-                            self.link_ready && self.job_started.is_none(),
-                            egui::Button::new(aim_label),
-                        )
-                        .on_hover_text("Puissance nominale calculée à partir de la consigne GRBL")
-                        .clicked()
-                    {
-                        if self.laser_aim_on {
-                            if self.send("M5 S0\nG0") {
-                                self.laser_aim_on = false;
-                            }
-                        } else {
-                            self.laser_aim_on = self.apply_aim_power();
-                        }
-                    }
-                    if ui
-                        .add_enabled(
-                            self.link_ready && self.has_asset() && self.job_started.is_none(),
-                            egui::Button::new("▶ Démarrer"),
-                        )
-                        .clicked()
-                    {
-                        if self.gcode.is_empty() {
-                            self.prepare()
-                        }
-                        if !self.gcode.is_empty() {
-                            self.confirm_start = true;
-                        }
-                    }
-                });
-            });
-        });
-        egui::SidePanel::left("connect")
+        let glass = self.preferences.theme == AppTheme::LiquidGlass;
+        #[cfg(target_os = "windows")]
+        {
+            let acrylic = glass && self.preferences.glass_acrylic;
+            if self.applied_acrylic != Some(acrylic) {
+                let applied = appearance::set_windows_acrylic(_frame, acrylic);
+                self.applied_acrylic = Some(acrylic);
+                self.acrylic_unavailable = acrylic && !applied;
+            }
+        }
+        let menu = egui::TopBottomPanel::top("menu_bar")
+            .frame(appearance::panel(ctx, true))
+            .show_separator_line(false)
+            .show(ctx, |ui| self.menu_bar(ui));
+        appearance::panel_reflection(ctx, menu.response.rect, glass);
+        let toolbar = egui::TopBottomPanel::top("top")
+            .frame(appearance::panel(ctx, true))
+            .show_separator_line(false)
+            .show(ctx, |ui| self.toolbar(ui));
+        appearance::panel_reflection(ctx, toolbar.response.rect, glass);
+        let sidebar = egui::SidePanel::left("connect")
             .resizable(true)
             .default_width(260.)
+            .min_width(200.0)
+            .frame(appearance::panel(ctx, false))
+            .show_separator_line(false)
             .show(ctx, |ui| {
-                ui.heading("Connexion GRBL");
-                if ui
-                    .add_enabled(self.link.is_none(), egui::Button::new("↻ Détecter GRBL"))
-                    .clicked()
-                {
-                    self.ports = comm::ports();
-                    self.selected = self.selected.min(self.ports.len().saturating_sub(1));
-                    match Link::detect() {
-                        Ok(link) => {
-                            self.link = Some(link);
-                            self.status = "Recherche de GRBL…".into();
+                egui::ScrollArea::vertical()
+                    .id_salt("machine_sidebar")
+                    .show(ui, |ui| {
+                        ui.heading("Connexion GRBL");
+                        if ui
+                            .add_enabled(self.link.is_none(), egui::Button::new("↻ Détecter GRBL"))
+                            .clicked()
+                        {
+                            self.ports = comm::ports();
+                            self.selected = self.selected.min(self.ports.len().saturating_sub(1));
+                            match Link::detect() {
+                                Ok(link) => {
+                                    self.link = Some(link);
+                                    self.status = "Recherche de GRBL…".into();
+                                }
+                                Err(error) => self.status = error.to_string(),
+                            }
                         }
-                        Err(error) => self.status = error.to_string(),
-                    }
-                }
-                if self.ports.is_empty() {
-                    ui.label("Aucun port COM/tty. Bluetooth SPP appairé apparaît ici.");
-                } else {
-                    egui::ComboBox::from_label("Port")
-                        .selected_text(self.ports.get(self.selected).cloned().unwrap_or_default())
-                        .show_ui(ui, |ui| {
-                            for (i, p) in self.ports.iter().enumerate() {
-                                ui.selectable_value(&mut self.selected, i, p);
+                        if self.ports.is_empty() {
+                            ui.label("Aucun port COM/tty. Bluetooth SPP appairé apparaît ici.");
+                        } else {
+                            egui::ComboBox::from_label("Port")
+                                .selected_text(
+                                    self.ports.get(self.selected).cloned().unwrap_or_default(),
+                                )
+                                .show_ui(ui, |ui| {
+                                    for (i, p) in self.ports.iter().enumerate() {
+                                        ui.selectable_value(&mut self.selected, i, p);
+                                    }
+                                });
+                        }
+                        if self.link.is_none() {
+                            if ui.button("Connecter 115200").clicked() {
+                                if let Some(p) = self.ports.get(self.selected) {
+                                    match Link::open(p.clone()) {
+                                        Ok(l) => {
+                                            self.link = Some(l);
+                                            self.status = format!("Attente de GRBL sur {p}…");
+                                        }
+                                        Err(e) => self.status = e.to_string(),
+                                    }
+                                }
+                            }
+                        } else if ui.button("Déconnecter").clicked() {
+                            self.link = None;
+                            self.link_ready = false;
+                            self.machine_pos = None;
+                            self.machine_state.clear();
+                            self.job_started = None;
+                            self.confirm_start = false;
+                            self.laser_aim_on = false;
+                            self.status = "Déconnecté".into()
+                        }
+                        ui.separator();
+                        if self.link_ready {
+                            if let Some(message) = self.motion_gate.message() {
+                                ui.colored_label(ui.visuals().warn_fg_color, message);
+                            }
+                        }
+                        self.jog_controls(ui);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    self.link_ready && self.motion_gate == MotionGate::Ready,
+                                    egui::Button::new("Set Origin"),
+                                )
+                                .clicked()
+                            {
+                                self.send("G92 X0 Y0");
                             }
                         });
-                }
-                if self.link.is_none() {
-                    if ui.button("Connecter 115200").clicked() {
-                        if let Some(p) = self.ports.get(self.selected) {
-                            match Link::open(p.clone()) {
-                                Ok(l) => {
-                                    self.link = Some(l);
-                                    self.status = format!("Attente de GRBL sur {p}…");
-                                }
-                                Err(e) => self.status = e.to_string(),
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(self.link_ready, egui::Button::new("Pause !"))
+                                .clicked()
+                            {
+                                self.send("!");
                             }
+                            if ui
+                                .add_enabled(
+                                    self.link_ready && self.motion_gate == MotionGate::Ready,
+                                    egui::Button::new("Resume ~"),
+                                )
+                                .clicked()
+                            {
+                                self.send("~");
+                            }
+                        });
+                        ui.separator();
+                        ui.heading("Console");
+                        if ui.button("Effacer logs").clicked() {
+                            self.log.clear()
                         }
-                    }
-                } else if ui.button("Déconnecter").clicked() {
-                    self.link = None;
-                    self.link_ready = false;
-                    self.machine_pos = None;
-                    self.machine_state.clear();
-                    self.job_started = None;
-                    self.confirm_start = false;
-                    self.laser_aim_on = false;
-                    self.status = "Déconnecté".into()
-                }
-                ui.separator();
-                ui.heading("Jog");
-                ui.horizontal(|ui| {
-                    ui.label("Pas mm");
-                });
-                for (label, cmd) in [
-                    ("←", "G91\nG0 X-1\nG90"),
-                    ("↑", "G91\nG0 Y1\nG90"),
-                    ("↓", "G91\nG0 Y-1\nG90"),
-                    ("→", "G91\nG0 X1\nG90"),
-                ] {
-                    if ui
-                        .add_enabled(self.link_ready, egui::Button::new(label))
-                        .clicked()
-                    {
-                        self.send(cmd);
-                    }
-                }
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(self.link_ready, egui::Button::new("Home $H"))
-                        .clicked()
-                    {
-                        self.send("$H");
-                    }
-                    if ui
-                        .add_enabled(self.link_ready, egui::Button::new("Set Origin"))
-                        .clicked()
-                    {
-                        self.send("G92 X0 Y0");
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(self.link_ready, egui::Button::new("Pause !"))
-                        .clicked()
-                    {
-                        self.send("!");
-                    }
-                    if ui
-                        .add_enabled(self.link_ready, egui::Button::new("Resume ~"))
-                        .clicked()
-                    {
-                        self.send("~");
-                    }
-                });
-                ui.separator();
-                ui.heading("Console");
-                if ui.button("Effacer logs").clicked() {
-                    self.log.clear()
-                }
-                egui::ScrollArea::vertical()
-                    .max_height(240.)
-                    .show(ui, |ui| {
-                        for l in self.log.iter().rev().take(100) {
-                            ui.monospace(l);
-                        }
+                        egui::ScrollArea::vertical()
+                            .max_height(240.)
+                            .show(ui, |ui| {
+                                for l in self.log.iter().rev().take(100) {
+                                    ui.monospace(l);
+                                }
+                            });
                     });
             });
-        egui::SidePanel::right("settings")
-            .resizable(true)
-            .default_width(290.0)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| self.settings_panel(ui));
-            });
-        egui::CentralPanel::default().show(ctx, |ui| self.canvas(ui));
-        self.image_dimensions_window(ctx);
-        self.machine_settings(ctx);
+        appearance::panel_reflection(ctx, sidebar.response.rect, glass);
+        if self.show_settings {
+            let settings = egui::CentralPanel::default()
+                .frame(appearance::panel(ctx, false))
+                .show(ctx, |ui| self.preferences_panel(ui));
+            appearance::panel_reflection(ctx, settings.response.rect, glass);
+        } else {
+            let tools = egui::SidePanel::right("settings")
+                .resizable(true)
+                .default_width(290.0)
+                .min_width(220.0)
+                .frame(appearance::panel(ctx, false))
+                .show_separator_line(false)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.settings_panel(ui));
+                });
+            appearance::panel_reflection(ctx, tools.response.rect, glass);
+            let canvas = egui::CentralPanel::default()
+                .frame(appearance::panel(ctx, false))
+                .show(ctx, |ui| self.canvas(ui));
+            appearance::panel_reflection(ctx, canvas.response.rect, glass);
+            self.image_dimensions_window(ctx);
+        }
         if self.confirm_start {
             egui::Window::new("Confirmer le travail laser").collapsible(false).resizable(false).show(ctx, |ui| {
                 ui.label("Le laser peut démarrer immédiatement. Vérifiez la zone, le point zéro, la ventilation et la protection oculaire.");
                 ui.horizontal(|ui| {
                     if ui.button("Annuler").clicked() { self.confirm_start = false; }
-                    if ui.add_enabled(self.link_ready, egui::Button::new("Démarrer le job")).clicked() {
+                    if ui.add_enabled(self.link_ready && self.motion_gate == MotionGate::Ready, egui::Button::new("Démarrer le job")).clicked() {
                         self.prepare();
                         if self.gcode.is_empty() {
                             self.confirm_start = false;
